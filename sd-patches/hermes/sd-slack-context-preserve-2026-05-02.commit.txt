@@ -1,0 +1,11 @@
+commit d70024809af185c0dfaba2437dfaabf61efd36a5
+Author:     CB <cb@sapidagency.com>
+AuthorDate: Sat May 2 15:30:33 2026 +0000
+Commit:     CB <cb@sapidagency.com>
+CommitDate: Sat May 2 15:30:33 2026 +0000
+
+    preserve SD Slack gateway context patches pre-update
+
+ gateway/platforms/slack.py          | 137 ++++++++++++++++++++++++++++++++++--
+ tests/gateway/test_slack_mention.py |  45 +++++++++++-
+ 2 files changed, 176 insertions(+), 6 deletions(-)
