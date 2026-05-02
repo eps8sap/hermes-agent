@@ -306,6 +306,8 @@ def test_thread_reply_with_active_session_processed():
     ) is True
 
 
+
+
 def test_thread_reply_without_active_session_ignored():
     adapter = _make_adapter(require_mention=True)
     assert _would_process(

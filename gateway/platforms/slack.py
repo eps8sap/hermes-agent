@@ -1927,6 +1927,20 @@ class SlackAdapter(BasePlatformAdapter):
             if thread_context:
                 text = thread_context + text
 
+        # For top-level channel mentions, optionally prepend recent channel
+        # history so the agent can see the immediate room context that led to
+        # the mention (useful for SD/EAE consensus workflows). This is bounded
+        # and off by default unless configured.
+        if not is_dm and not is_thread_reply and self._slack_channel_context_enabled():
+            channel_context = await self._fetch_channel_context(
+                channel_id=channel_id,
+                current_ts=ts,
+                team_id=team_id,
+                limit=self._slack_channel_context_limit(),
+            )
+            if channel_context:
+                text = channel_context + text
+
         # Determine message type
         msg_type = MessageType.TEXT
         if (original_text or "").startswith("/"):
@@ -2477,7 +2491,93 @@ class SlackAdapter(BasePlatformAdapter):
 
         # (approval state already consumed by atomic pop above)
 
-    # ----- Thread context fetching -----
+    # ----- Channel/thread context fetching -----
+
+    def _slack_channel_context_enabled(self) -> bool:
+        """Return whether top-level channel mentions should include recent channel history."""
+        raw = self.config.extra.get("channel_context_enabled")
+        if raw is None:
+            raw = os.getenv("SLACK_CHANNEL_CONTEXT_ENABLED", "false")
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+    def _slack_channel_context_limit(self) -> int:
+        """Bound the number of recent channel messages fetched for top-level context."""
+        raw = self.config.extra.get("channel_context_limit")
+        if raw is None:
+            raw = os.getenv("SLACK_CHANNEL_CONTEXT_LIMIT", "20")
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = 20
+        return max(1, min(value, 50))
+
+    async def _fetch_channel_context(
+        self, channel_id: str, current_ts: str, team_id: str = "", limit: int = 20,
+    ) -> str:
+        """Fetch recent channel messages before the current top-level mention.
+
+        This gives the agent bounded room context when it is pulled into an
+        existing channel discussion. It uses conversations.history, so it only
+        sees channels the bot has been invited to and scopes Slack has granted.
+        """
+        cache_key = f"channel:{channel_id}:{current_ts}:{limit}"
+        now = time.monotonic()
+        cached = self._thread_context_cache.get(cache_key)
+        if cached and (now - cached.fetched_at) < self._THREAD_CACHE_TTL:
+            return cached.content
+
+        try:
+            client = self._get_client(channel_id)
+            result = await client.conversations_history(
+                channel=channel_id,
+                latest=current_ts,
+                inclusive=False,
+                limit=limit,
+            )
+            messages = list(reversed(result.get("messages", [])))
+            if not messages:
+                return ""
+
+            bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
+            context_parts = []
+            for msg in messages:
+                # Skip threaded replies; top-level context should summarize the
+                # channel surface, while thread context is fetched separately.
+                if msg.get("thread_ts") and msg.get("thread_ts") != msg.get("ts"):
+                    continue
+
+                msg_user = msg.get("user", "unknown")
+                if bot_uid and msg_user == bot_uid:
+                    continue
+
+                msg_text = msg.get("text", "").strip()
+                if not msg_text:
+                    continue
+                if bot_uid:
+                    msg_text = msg_text.replace(f"<@{bot_uid}>", "").strip()
+
+                name = await self._resolve_user_name(msg_user, chat_id=channel_id)
+                context_parts.append(f"{name}: {msg_text}")
+
+            content = ""
+            if context_parts:
+                content = (
+                    "[Channel context — recent messages before this mention (not yet in conversation history):]\n"
+                    + "\n".join(context_parts)
+                    + "\n[End of channel context]\n\n"
+                )
+
+            self._thread_context_cache[cache_key] = _ThreadContextCache(
+                content=content,
+                fetched_at=now,
+                message_count=len(context_parts),
+            )
+            return content
+        except Exception as e:
+            logger.warning("[Slack] Failed to fetch channel context: %s", e)
+            return ""
 
     async def _fetch_thread_context(
         self, channel_id: str, thread_ts: str, current_ts: str,
@@ -2582,7 +2682,7 @@ class SlackAdapter(BasePlatformAdapter):
                 if not msg_text:
                     continue
 
-                # Strip bot mentions from context messages
+                # Strip our bot mention from context messages
                 if bot_uid:
                     msg_text = msg_text.replace(f"<@{bot_uid}>", "").strip()
 
